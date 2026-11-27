@@ -76,6 +76,18 @@ Page {
     titleBar: ChatTitleBar {}
 
     // Invite More: in a one-to-one chat it makes a new group (this person already ticked), in a group it adds people.
+    // Rows use per-kind delegates (msgList.rowTypeFor). If a replace changes the kind, remove and
+    // re-insert so the ListView builds the matching delegate instead of reusing the old one.
+    function safeReplaceRow(idx, row) {
+        var old = msgModel.value(idx);
+        if (old && msgList.rowTypeFor(old) !== msgList.rowTypeFor(row)) {
+            msgModel.removeAt(idx);
+            msgModel.insert(idx, row);
+        } else {
+            msgModel.replace(idx, row);
+        }
+    }
+
     function openInviteMore() {
         if (chatViewPage.isGroup) {
             groupInviteSheet.openInvite(chatViewPage.threadId, chatViewPage.threadName, chatViewPage.avatarUrl);
@@ -171,7 +183,7 @@ Page {
             if ((d.msgId || "") === msgId) {
                 if (d.ts === newTs) return;
                 d.ts = newTs;
-                msgModel.replace(j, d);
+                chatViewPage.safeReplaceRow(j, d);
                 chatViewPage.rebuildGroups();
                 return;
             }
@@ -191,7 +203,7 @@ Page {
                 }
                 d.content    = "";
                 d.msgType    = 99;
-                msgModel.replace(j, d);
+                chatViewPage.safeReplaceRow(j, d);
                 return;
             }
         }
@@ -662,7 +674,7 @@ Page {
                 var row = msgModel.value(idx);
                 row = JSON.parse(JSON.stringify(row));
                 row.reactions = msgList.summarizePills(msgId);
-                msgModel.replace(idx, row);
+                chatViewPage.safeReplaceRow(idx, row);
             }
 
             function applyReactionRecord(msgId, uid, icon) {
@@ -774,9 +786,34 @@ Page {
             }
             function doDeleteMsg(msgId)    {}
 
+            // Perf: one delegate per row kind, so a text row no longer builds the photo/video/call/
+            // link/sticker bubbles. Mirrors the visible: conditions of those bubbles.
+            function rowTypeFor(data) {
+                if (!data) return "text";
+                if (data.kind && data.kind !== "message") return "full";
+                var mt = String(data.msgType);
+                if (mt === "99") return "text";
+                if (mt === "3" || mt === "4" || mt === "5" || mt === "6") return "full";
+                if (mt === "2") return "photo";
+                var c = data.content;
+                if (typeof c === "string" && c.length > 1 && c.charAt(0) === "{"
+                    && (c.indexOf("normalUrl") >= 0 || c.indexOf("thumbUrl") >= 0
+                        || c.indexOf("thumb") >= 0 || c.indexOf("href") >= 0)) return "photo";
+                return "text";
+            }
+            function itemType(data, indexPath) { return msgList.rowTypeFor(data); }
+
             listItemComponents: [
                 ListItemComponent {
-                    type: ""
+                    type: "text"
+                    ChatBubbleItemText {}
+                },
+                ListItemComponent {
+                    type: "photo"
+                    ChatBubbleItemPhoto {}
+                },
+                ListItemComponent {
+                    type: "full"
                     ChatBubbleItem {}
                 }
             ]
@@ -1421,7 +1458,7 @@ Page {
             return;
         } else {
             for (var i2 = 0; i2 < size; i2++) {
-                msgModel.replace(i2, items[i2]);
+                chatViewPage.safeReplaceRow(i2, items[i2]);
             }
         }
         if (scrollAfter) {
@@ -1478,7 +1515,7 @@ Page {
             msg.quoteMsgType    = it.quoteMsgType;
             msg.quoteOwnerId    = it.quoteOwnerId;
         }
-        msgModel.replace(target, msg);
+        chatViewPage.safeReplaceRow(target, msg);
         return true;
     }
 
@@ -1494,7 +1531,7 @@ Page {
                 return;
             }
             it.sendFailed = true;
-            msgModel.replace(k, it);
+            chatViewPage.safeReplaceRow(k, it);
             return;
         }
     }

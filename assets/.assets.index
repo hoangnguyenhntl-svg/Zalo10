@@ -1,5 +1,5 @@
 1
-836
+838
 AboutSheet.qml
 ActiveFrameCover.qml
 AttachPickerSheet.qml
@@ -18,6 +18,8 @@ chat/BubbleSticker.qml
 chat/BubbleVideo.qml
 chat/ChatAttachPreviewBar.qml
 chat/ChatBubbleItem.qml
+chat/ChatBubbleItemPhoto.qml
+chat/ChatBubbleItemText.qml
 chat/ChatMessageFlowConnections.qml
 chat/ChatQuickMessageBar.qml
 chat/ChatReplyPreviewBar.qml

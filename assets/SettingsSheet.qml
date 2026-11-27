@@ -15,6 +15,17 @@ Sheet {
         settingsNav.push(p);
     }
 
+    // Shortcut from the app menu / Chats tab: open Data & Backup and ask to start phone sync.
+    function openPhoneSync() {
+        while (settingsNav.count() > 1) settingsNav.pop();
+        var p = dataDef.createObject();
+        if (!p) return;
+        p.sheet = settingsSheetRoot;
+        settingsNav.push(p);
+        settingsSheetRoot.open();
+        p.askPhoneSync();
+    }
+
     NavigationPane {
         id: settingsNav
 

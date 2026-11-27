@@ -8,6 +8,12 @@ Page {
     property variant sheet
     titleBar: SettingsTitleBar { heading: "Data & Backup" }
 
+    // Shortcut entry (app menu / Chats tab, via SettingsSheet.openPhoneSync()).
+    function askPhoneSync() {
+        if (zService.isPhoneSyncing()) phoneSyncProgressDialog.show();
+        else phoneSyncConfirm.show();
+    }
+
     function doExport() {
         exportProgressToast.body = "Exporting data…";
         exportProgressToast.show();

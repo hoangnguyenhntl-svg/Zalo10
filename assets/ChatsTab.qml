@@ -7,6 +7,7 @@ import "lists/avatarhub.js" as AvatarHub
 NavigationPane {
     id: chatsNav
     signal myProfileRequested()
+    signal phoneSyncRequested()
     peekEnabled: false
 
     onPopTransitionEnded: {
@@ -80,6 +81,12 @@ NavigationPane {
         ]
 
         actions: [
+            ActionItem {
+                title: "Sync Messages from Phone"
+                imageSource: "asset:///images/ChatsTab/ic_sync.png"
+                ActionBar.placement: ActionBarPlacement.InOverflow
+                onTriggered: { chatsNav.phoneSyncRequested() }
+            },
             ActionItem {
                 title: "Mark All as Read"
                 imageSource: "asset:///images/ChatsTab/ai_add_task.png"

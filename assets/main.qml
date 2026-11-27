@@ -31,6 +31,11 @@ TabbedPane {
                 onTriggered: { settingsSheet.open(); }
             },
             ActionItem {
+                title: "Sync Messages"
+                imageSource: "asset:///images/ChatsTab/ic_sync.png"
+                onTriggered: { settingsSheet.openPhoneSync(); }
+            },
+            ActionItem {
                 title: "Feedback"
                 imageSource: "asset:///images/ic_mail.png"
                 onTriggered: { app.invokeEmail("Berrylife2025@gmail.com", "Zalo10 Feedback"); }
@@ -103,6 +108,7 @@ TabbedPane {
         ChatsTab {
             id: chatsTabContent
             onMyProfileRequested: root.openMyProfile(chatsTabContent)
+            onPhoneSyncRequested: settingsSheet.openPhoneSync()
             selfAvatar: root.selfAvatar
         }
     }
