@@ -120,7 +120,12 @@ void ZaloService::onPhoneSyncTick()
                 if ((rt->ri & 63) == 0 && clock.elapsed() >= PS_SLICE_MS) break;
             }
             if (rt->ri >= p.rows.size()) { rt->pi++; rt->ri = 0; }
-            if (clock.elapsed() >= PS_SLICE_MS) { rt->tick->start(); return; }
+            if (clock.elapsed() >= PS_SLICE_MS) {
+                int pct = 55 + (rt->parts.isEmpty() ? 0 : (int)(7 * rt->pi / rt->parts.size()));
+                emit phoneSyncProgress(pct, QString::fromUtf8("Matching conversations… (%1/%2)").arg(rt->pi).arg(rt->parts.size()));
+                rt->tick->start();
+                return;
+            }
         }
         for (int i = 0; i < rt->parts.size(); ++i) {
             PsPart &p = rt->parts[i];
@@ -162,9 +167,6 @@ void ZaloService::onPhoneSyncTick()
 
         if (rt->find) { sqlite3_finalize(rt->find); rt->find = 0; }
         sqlite3_prepare_v2(m_db, psInsertSql(), -1, &rt->ins, 0);
-        sqlite3_prepare_v2(m_db,
-            "INSERT OR IGNORE INTO phone_sync_pending (kind, shortId, glb, cli, sender, ts, type, content) "
-            "VALUES (?,?,?,?,?,?,?,?)", -1, &rt->pend, 0);
         rt->phase = 2; rt->pi = 0; rt->ri = 0; rt->doneRows = 0;
         emit phoneSyncProgress(62, QString::fromUtf8("Importing messages…"));
         rt->tick->start();
@@ -176,29 +178,47 @@ void ZaloService::onPhoneSyncTick()
         while (rt->pi < rt->parts.size()) {
             PsPart &p = rt->parts[rt->pi];
             if (p.threadLong.isEmpty()) {
-                // Not matched automatically: keep the rows so the user can assign the conversation by hand
-                // (Settings > Data & Backup > Match Conversations -> phoneSyncAssign()).
+                // Not matched automatically: keep the part file and a one-row summary so the user can assign
+                // the conversation by hand (Settings > Data & Backup > Match Conversations -> phoneSyncAssign()).
                 QString kind = p.isGroup ? "g" : "u";
-                while (rt->ri < p.rows.size()) {
-                    const PsRow &r = p.rows[rt->ri++];
-                    rt->doneRows++;
-                    if (r.glb == "0" || r.content.isEmpty() || !rt->pend) continue;
-                    qint64 ts = r.ts;
-                    if (ts > 0 && ts < 1000000000000LL) ts *= 1000;
-                    sqlite3_reset(rt->pend);
-                    sqlite3_bind_text (rt->pend, 1, kind.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                    sqlite3_bind_text (rt->pend, 2, p.shortId.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                    sqlite3_bind_text (rt->pend, 3, r.glb.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                    sqlite3_bind_text (rt->pend, 4, r.cli.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                    sqlite3_bind_text (rt->pend, 5, r.sender.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                    sqlite3_bind_int64(rt->pend, 6, (sqlite3_int64)ts);
-                    sqlite3_bind_int  (rt->pend, 7, r.type);
-                    sqlite3_bind_text (rt->pend, 8, r.content.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                    sqlite3_step(rt->pend);
-                    if (sqlite3_changes(m_db) > 0) rt->staged++;
-                    if ((rt->ri & 63) == 0 && clock.elapsed() >= PS_SLICE_MS) break;
+                int count = 0;
+                qint64 lastTs = 0;
+                QList<int> recent;   // indices of the 4 newest rows, newest first
+                for (int k = 0; k < p.rows.size(); ++k) {
+                    const PsRow &r = p.rows[k];
+                    if (r.glb == "0" || r.content.isEmpty()) continue;
+                    count++;
+                    if (r.ts > lastTs) lastTs = r.ts;
+                    int at = 0;
+                    while (at < recent.size() && p.rows[recent[at]].ts >= r.ts) at++;
+                    if (at < 4) { recent.insert(at, k); if (recent.size() > 4) recent.removeLast(); }
                 }
-                if (rt->ri >= p.rows.size()) { rt->pi++; rt->ri = 0; }
+                rt->doneRows += p.rows.size();
+                if (lastTs > 0 && lastTs < 1000000000000LL) lastTs *= 1000;
+                QStringList lines;
+                for (int k = recent.size() - 1; k >= 0; --k) {     // oldest first
+                    const PsRow &r = p.rows[recent[k]];
+                    int ot = 0; QString oc; qint64 stk = 0;
+                    if (!psConvertRow(r.type, r.content, ot, oc, stk)) continue;
+                    lines << ((r.sender == rt->meShort) ? QString::fromUtf8("You: ") : QString()) + psPreviewText(ot, oc);
+                }
+                if (count > 0 && !p.filePath.isEmpty() && psKeepFile(p.filePath, psPendingFile(kind, p.shortId))) {
+                    p.filePath.clear();
+                    sqlite3_stmt *mt = 0;
+                    if (sqlite3_prepare_v2(m_db,
+                            "INSERT OR REPLACE INTO phone_sync_pending_meta (kind, shortId, count, lastTs, preview) VALUES (?,?,?,?,?)",
+                            -1, &mt, 0) == SQLITE_OK) {
+                        sqlite3_bind_text (mt, 1, kind.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text (mt, 2, p.shortId.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_int  (mt, 3, count);
+                        sqlite3_bind_int64(mt, 4, (sqlite3_int64)lastTs);
+                        sqlite3_bind_text (mt, 5, lines.join("\n").toUtf8().constData(), -1, SQLITE_TRANSIENT);
+                        sqlite3_step(mt);
+                        sqlite3_finalize(mt);
+                    }
+                    rt->staged++;
+                }
+                rt->pi++; rt->ri = 0;
                 if (clock.elapsed() >= PS_SLICE_MS) break;
                 continue;
             }
@@ -244,14 +264,9 @@ void ZaloService::onPhoneSyncTick()
                 if ((rt->ri & 63) == 0 && clock.elapsed() >= PS_SLICE_MS) break;
             }
             if (rt->ri >= p.rows.size()) {
-                // Matched now: drop rows an earlier sync had kept for manual matching.
-                sqlite3_stmt *del = 0;
-                if (sqlite3_prepare_v2(m_db, "DELETE FROM phone_sync_pending WHERE kind=? AND shortId=?", -1, &del, 0) == SQLITE_OK) {
-                    sqlite3_bind_text(del, 1, p.isGroup ? "g" : "u", -1, SQLITE_TRANSIENT);
-                    sqlite3_bind_text(del, 2, p.shortId.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                    sqlite3_step(del);
-                    sqlite3_finalize(del);
-                }
+                // Matched now: drop what an earlier sync kept for manual matching, and the temporary file.
+                psDropPending(m_db, p.isGroup ? "g" : "u", p.shortId);
+                if (!p.filePath.isEmpty()) { QFile::remove(p.filePath); p.filePath.clear(); }
                 rt->pi++; rt->ri = 0;
             }
             if (clock.elapsed() >= PS_SLICE_MS) break;

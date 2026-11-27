@@ -207,7 +207,8 @@ public:
     Q_INVOKABLE void startPhoneSync();
     Q_INVOKABLE void cancelPhoneSync();
     Q_INVOKABLE bool isPhoneSyncing() const;
-    // Phone-sync conversations that could not be matched automatically (rows kept in phone_sync_pending):
+    // Phone-sync conversations that could not be matched automatically (part files kept in
+    // ~/phonesync_pending, summaries in phone_sync_pending_meta):
     // [{kind "u"/"g", shortId, isGroup, count, lastTs, preview}]. phoneSyncAssign() maps one to a friend or
     // group, imports its rows and returns how many were imported (-1 on error).
     Q_INVOKABLE QVariantList phoneSyncUnmatched();

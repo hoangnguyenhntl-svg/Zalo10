@@ -1,9 +1,9 @@
 #include "core/phonesync/PhoneSyncCommon.hpp"
 
 // Manual matching for phone-sync conversations that could not be mapped automatically.
-// onPhoneSyncTick() keeps their rows in phone_sync_pending; the user picks the friend or group they
-// belong to (settings/PhoneSyncMatchPage.qml), phoneSyncAssign() stores the mapping in
-// phone_sync_alias (so later syncs match it automatically) and imports the rows.
+// onPhoneSyncTick() keeps their part files in psPendingDir() with a summary in phone_sync_pending_meta;
+// the user picks the friend or group they belong to (settings/PhoneSyncMatchPage.qml), phoneSyncAssign()
+// stores the mapping in phone_sync_alias (so later syncs match it automatically) and imports the rows.
 
 namespace {
 
@@ -20,49 +20,28 @@ QVariantList ZaloService::phoneSyncUnmatched()
     if (!m_db) return out;
     psEnsureTables(m_db);
 
-    QSettings s("BerryLife", "Zalo10");
-    QString meShort = s.value("phonesync/meShort_" + m_uid).toString();
-
+    QStringList gone;
     sqlite3_stmt *st = 0;
-    sqlite3_stmt *pv = 0;
-    sqlite3_prepare_v2(m_db,
-        "SELECT sender, type, content FROM phone_sync_pending WHERE kind=? AND shortId=? "
-        "ORDER BY ts DESC LIMIT 4", -1, &pv, 0);
     if (sqlite3_prepare_v2(m_db,
-            "SELECT kind, shortId, COUNT(*), MAX(ts) FROM phone_sync_pending "
-            "GROUP BY kind, shortId ORDER BY MAX(ts) DESC", -1, &st, 0) == SQLITE_OK) {
+            "SELECT kind, shortId, count, lastTs, preview FROM phone_sync_pending_meta ORDER BY lastTs DESC",
+            -1, &st, 0) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             QString kind = QString::fromUtf8((const char *)sqlite3_column_text(st, 0));
             QString sh   = QString::fromUtf8((const char *)sqlite3_column_text(st, 1));
+            if (!QFile::exists(psPendingFile(kind, sh))) { gone << kind << sh; continue; }
+            const unsigned char *pv = sqlite3_column_text(st, 4);
             QVariantMap m;
             m["kind"]    = kind;
             m["shortId"] = sh;
             m["isGroup"] = (kind == "g");
             m["count"]   = sqlite3_column_int(st, 2);
             m["lastTs"]  = QString::number((qlonglong)sqlite3_column_int64(st, 3));
-
-            QStringList lines;
-            if (pv) {
-                sqlite3_reset(pv);
-                sqlite3_bind_text(pv, 1, kind.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                sqlite3_bind_text(pv, 2, sh.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-                while (sqlite3_step(pv) == SQLITE_ROW) {
-                    QString sender  = QString::fromUtf8((const char *)sqlite3_column_text(pv, 0));
-                    int     type    = sqlite3_column_int(pv, 1);
-                    const unsigned char *c = sqlite3_column_text(pv, 2);
-                    QString content = c ? QString::fromUtf8((const char *)c) : QString();
-                    int ot = 0; QString oc; qint64 stk = 0;
-                    if (!psConvertRow(type, content, ot, oc, stk)) continue;
-                    QString who = (!meShort.isEmpty() && sender == meShort) ? QString::fromUtf8("You: ") : QString();
-                    lines.prepend(who + psPreviewText(ot, oc));   // oldest first
-                }
-            }
-            m["preview"] = lines.join("\n");
+            m["preview"] = pv ? QString::fromUtf8((const char *)pv) : QString();
             out.append(m);
         }
         sqlite3_finalize(st);
     }
-    if (pv) sqlite3_finalize(pv);
+    for (int i = 0; i + 1 < gone.size(); i += 2) psDropPending(m_db, gone[i], gone[i + 1]);
     return out;
 }
 
@@ -154,28 +133,35 @@ int ZaloService::phoneSyncAssign(const QString &kind, const QString &shortId, co
 
     qint64 cleared = psQueryString(m_db, "SELECT clearedAt FROM cleared_threads WHERE threadId=?", threadId).toLongLong();
 
-    // 3. Import the kept rows.
+    // 3. Import the rows of the kept part file (same columns PsDecodeThread reads).
+    sqlite3 *part = 0;
+    QString partPath = psPendingFile(kind, shortId);
+    if (!QFile::exists(partPath)
+        || sqlite3_open_v2(partPath.toUtf8().constData(), &part, SQLITE_OPEN_READONLY, 0) != SQLITE_OK) {
+        if (part) sqlite3_close(part);
+        qWarning() << "[PhoneSync] manual match: kept conversation file missing";
+        psDropPending(m_db, kind, shortId);
+        return -1;
+    }
     int imported = 0;
     QSet<qint64> stickers;
     sqlite3_stmt *ins = 0;
-    if (sqlite3_prepare_v2(m_db, psInsertSql(), -1, &ins, 0) != SQLITE_OK) return -1;
+    if (sqlite3_prepare_v2(m_db, psInsertSql(), -1, &ins, 0) != SQLITE_OK) { sqlite3_close(part); return -1; }
     sqlite3_exec(m_db, "BEGIN", 0, 0, 0);
-    if (sqlite3_prepare_v2(m_db,
-            "SELECT glb, cli, sender, ts, type, content FROM phone_sync_pending WHERE kind=? AND shortId=? ORDER BY ts",
+    if (sqlite3_prepare_v2(part,
+            "SELECT GlbMsgId, CliMsgId, SenderId, TimeStamp, MsgType, MsgContent FROM ChatContent ORDER BY TimeStamp",
             -1, &st, 0) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, kind.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(st, 2, shortId.toUtf8().constData(), -1, SQLITE_TRANSIENT);
         while (sqlite3_step(st) == SQLITE_ROW) {
-            QString glb    = QString::fromUtf8((const char *)sqlite3_column_text(st, 0));
-            const unsigned char *cliC = sqlite3_column_text(st, 1);
-            QString cli    = cliC ? QString::fromUtf8((const char *)cliC) : QString();
-            QString sender = QString::fromUtf8((const char *)sqlite3_column_text(st, 2));
+            QString glb    = QString::number((qlonglong)sqlite3_column_int64(st, 0));
+            QString cli    = QString::number((qlonglong)sqlite3_column_int64(st, 1));
+            QString sender = QString::number((qlonglong)sqlite3_column_int64(st, 2));
             qint64  ts     = (qint64)sqlite3_column_int64(st, 3);
+            if (ts > 0 && ts < 1000000000000LL) ts *= 1000;
             int     type   = sqlite3_column_int(st, 4);
             const unsigned char *c = sqlite3_column_text(st, 5);
             QString content = c ? QString::fromUtf8((const char *)c) : QString();
 
-            if (glb.isEmpty() || glb == "0") continue;
+            if (glb.isEmpty() || glb == "0" || content.isEmpty()) continue;
             if (cleared > 0 && ts <= cleared) continue;
             if (isMessageDeletedForMe(glb)) continue;
             int outType = 0; QString outContent; qint64 stk = 0;
@@ -195,6 +181,7 @@ int ZaloService::phoneSyncAssign(const QString &kind, const QString &shortId, co
     }
     sqlite3_finalize(ins);
     sqlite3_exec(m_db, "COMMIT", 0, 0, 0);
+    sqlite3_close(part);
 
     phoneSyncDismiss(kind, shortId);
 
@@ -210,11 +197,5 @@ void ZaloService::phoneSyncDismiss(const QString &kind, const QString &shortId)
 {
     if (!m_db) return;
     psEnsureTables(m_db);
-    sqlite3_stmt *del = 0;
-    if (sqlite3_prepare_v2(m_db, "DELETE FROM phone_sync_pending WHERE kind=? AND shortId=?", -1, &del, 0) == SQLITE_OK) {
-        sqlite3_bind_text(del, 1, kind.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(del, 2, shortId.toUtf8().constData(), -1, SQLITE_TRANSIENT);
-        sqlite3_step(del);
-        sqlite3_finalize(del);
-    }
+    psDropPending(m_db, kind, shortId);
 }

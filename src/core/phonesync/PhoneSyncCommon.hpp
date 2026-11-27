@@ -54,6 +54,7 @@ struct PsPart {
     QString       schema;      // diagnostics: tables(columns) found in the part database
     int           apiRows;     // diagnostics: rows in ApiSafe
     QSet<QString> longIds;     // diagnostics: 17-19 digit numbers seen in message contents
+    QString       filePath;    // the part's SQLite file (kept for unmatched parts, see psPendingDir())
     PsPart() : isGroup(false), apiRows(0) {}
 };
 
@@ -81,18 +82,51 @@ inline QString psQueryString(sqlite3 *db, const char *sql, const QString &arg)
     return out;
 }
 
-// phone_sync_alias: short phone id -> Zalo10 id. phone_sync_pending: rows of conversations that could not
-// be matched automatically, kept so the user can assign them by hand (Settings > Data & Backup).
+// phone_sync_alias: short phone id -> Zalo10 id.
+// Conversations that could not be matched automatically keep their decoded part file (one SQLite file per
+// conversation, as the phone sends it) in psPendingDir(), plus one summary row in phone_sync_pending_meta,
+// so the user can assign them by hand later (Settings > Data & Backup > Match Conversations). Copying every
+// row into zalo_messages.db instead made a full-history sync take forever on the device.
 inline void psEnsureTables(sqlite3 *db)
 {
     sqlite3_exec(db,
         "CREATE TABLE IF NOT EXISTS phone_sync_alias ("
         "kind TEXT NOT NULL, shortId TEXT NOT NULL, longId TEXT NOT NULL, name TEXT, "
         "PRIMARY KEY(kind, shortId))", 0, 0, 0);
+    sqlite3_exec(db, "DROP TABLE IF EXISTS phone_sync_pending", 0, 0, 0);   // row copy of an earlier build
     sqlite3_exec(db,
-        "CREATE TABLE IF NOT EXISTS phone_sync_pending ("
-        "kind TEXT NOT NULL, shortId TEXT NOT NULL, glb TEXT NOT NULL, cli TEXT, sender TEXT, "
-        "ts INTEGER, type INTEGER, content TEXT, PRIMARY KEY(kind, shortId, glb))", 0, 0, 0);
+        "CREATE TABLE IF NOT EXISTS phone_sync_pending_meta ("
+        "kind TEXT NOT NULL, shortId TEXT NOT NULL, count INTEGER, lastTs INTEGER, preview TEXT, "
+        "PRIMARY KEY(kind, shortId))", 0, 0, 0);
+}
+
+inline QString psPendingDir() { return QDir::homePath() + "/phonesync_pending"; }
+
+inline QString psPendingFile(const QString &kind, const QString &shortId)
+{
+    return psPendingDir() + "/" + kind + "_" + shortId + ".sqlite";
+}
+
+// Moves (or copies, across file systems) a decoded part file into the pending folder.
+inline bool psKeepFile(const QString &from, const QString &to)
+{
+    QDir().mkpath(psPendingDir());
+    if (QFile::exists(to)) QFile::remove(to);
+    if (QFile::rename(from, to)) return true;
+    if (QFile::copy(from, to)) { QFile::remove(from); return true; }
+    return false;
+}
+
+inline void psDropPending(sqlite3 *db, const QString &kind, const QString &shortId)
+{
+    QFile::remove(psPendingFile(kind, shortId));
+    sqlite3_stmt *del = 0;
+    if (sqlite3_prepare_v2(db, "DELETE FROM phone_sync_pending_meta WHERE kind=? AND shortId=?", -1, &del, 0) == SQLITE_OK) {
+        sqlite3_bind_text(del, 1, kind.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(del, 2, shortId.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(del);
+        sqlite3_finalize(del);
+    }
 }
 
 // Converts one phone ChatContent row into the (msgType, content) Zalo10 stores: 0 text, 2 photo,
@@ -379,7 +413,8 @@ protected:
                 }
                 sqlite3_close(db);
             }
-            QFile::remove(path);
+            // Kept until the import: unmatched parts move to psPendingDir(), the rest are deleted then.
+            part.filePath = path;
             parts.append(part);
         }
         ok = true;
@@ -454,7 +489,7 @@ struct PhoneSyncRuntime {
     sqlite3_stmt   *find;
     sqlite3_stmt   *pend;         // INSERT into phone_sync_pending (unmatched conversations)
     int             imported;
-    int             staged;       // rows kept for manual matching
+    int             staged;       // conversations kept for manual matching
     QSet<QString>   importedThreads;
     QSet<qint64>    stickers;     // sticker ids seen, downloaded once at the end
     QMap<int, int>  typeSeen;     // diagnostics: phone MsgType -> rows
@@ -483,6 +518,10 @@ static inline void psCleanup(PhoneSyncRuntime *rt, sqlite3 *db)
     if (rt->ins)  { sqlite3_finalize(rt->ins);  rt->ins = 0; }
     if (rt->find) { sqlite3_finalize(rt->find); rt->find = 0; }
     if (rt->pend) { sqlite3_finalize(rt->pend); rt->pend = 0; }
+    for (int i = 0; i < rt->parts.size(); ++i) {           // temporary part files not moved/deleted yet
+        if (!rt->parts[i].filePath.isEmpty()) QFile::remove(rt->parts[i].filePath);
+        rt->parts[i].filePath.clear();
+    }
     if (rt->rsa)  { PhoneSyncCore::rsaFree(rt->rsa); rt->rsa = 0; }
     (void)db;
 }
