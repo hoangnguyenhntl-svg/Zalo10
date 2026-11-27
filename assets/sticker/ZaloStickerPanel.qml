@@ -113,8 +113,10 @@ Container {
         TextField {
             id: searchField
             hintText: "Search Zalo stickers (e.g. haha, love, hi)"
-            input.submitKey: SubmitKey.Search
-            input.onSubmitted: { zpanel.search(searchField.text); }
+            input {
+                submitKey: SubmitKey.Search
+                onSubmitted: { zpanel.search(searchField.text); }
+            }
         }
     }
 
