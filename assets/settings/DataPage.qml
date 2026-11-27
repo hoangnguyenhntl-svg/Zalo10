@@ -23,8 +23,12 @@ Page {
 
     // Shortcut entry (app menu / Chats tab, via SettingsSheet.openPhoneSync()).
     function askPhoneSync() {
-        if (zService.isPhoneSyncing()) phoneSyncProgressDialog.show();
-        else phoneSyncConfirm.show();
+        if (zService.isPhoneSyncing()) {
+            phoneSyncProgressDialog.hiddenByUser = false;
+            phoneSyncProgressDialog.show();
+        } else {
+            phoneSyncConfirm.show();
+        }
     }
 
     function doExport() {
@@ -140,6 +144,7 @@ Page {
                 if (result !== SystemUiResult.ConfirmButtonSelection) return;
                 phoneSyncProgressDialog.progress = 0;
                 phoneSyncProgressDialog.statusMessage = "Starting…";
+                phoneSyncProgressDialog.hiddenByUser = false;
                 phoneSyncProgressDialog.show();
                 zService.startPhoneSync();
             }
@@ -151,8 +156,13 @@ Page {
             state: SystemUiProgressState.Active
             confirmButton.label: "Hide"
             cancelButton.label: "Stop"
+            // System dialogs only repaint changed properties on show(); see onPhoneSyncProgress.
+            property bool hiddenByUser: false
+            property int  lastPct: -1
+            property variant lastShownMs: 0
             onFinished: {
                 if (result === SystemUiResult.CancelButtonSelection) zService.cancelPhoneSync();
+                else if (result === SystemUiResult.ConfirmButtonSelection) phoneSyncProgressDialog.hiddenByUser = true;
             }
         },
         SystemToast {
@@ -163,8 +173,16 @@ Page {
         Connections {
             target: zService
             onPhoneSyncProgress: {
-                phoneSyncProgressDialog.progress = percent;
-                phoneSyncProgressDialog.statusMessage = text;
+                // A visible SystemProgressDialog does not repaint property changes until show() is called.
+                // Progress can arrive every ~30 ms while importing: repaint only on a new percent or after 1 s.
+                var now = new Date().getTime();
+                var d = phoneSyncProgressDialog;
+                if (percent === d.lastPct && now - d.lastShownMs < 1000) return;
+                d.lastPct = percent;
+                d.lastShownMs = now;
+                d.progress = percent;
+                d.statusMessage = percent + "% · " + text;
+                if (!d.hiddenByUser) d.show();
             }
             onPhoneSyncFinished: {
                 page.refreshUnmatched();
