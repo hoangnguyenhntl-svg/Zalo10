@@ -84,6 +84,7 @@ SOURCES += \
     src/core/messages/ZaloService_Messages_Notify.cpp \
     src/core/messages/ZaloService_Messages_Photo.cpp \
     src/core/messages/ZaloService_Messages_Gif.cpp \
+    src/core/messages/ZaloService_Messages_ZaloSticker.cpp \
     src/core/stickers/StickerManager.cpp \
     src/core/messages/ZaloService_Messages_PhotoFetch.cpp \
     src/core/messages/ZaloService_Messages_Send.cpp \

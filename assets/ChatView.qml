@@ -1584,6 +1584,13 @@ Page {
 
     // Sends a sticker file from an installed pack. It shows up as an image bubble with the same
     // "local_img_" placeholder the photo flow uses, so the WS echo / messageSent replace it the same way.
+    // A real Zalo sticker (EmojiPanel > Zalo tab); the sent message arrives through newMessage.
+    function sendZaloSticker(stickerId, cateId, type) {
+        if (!chatViewPage.threadId || chatViewPage.threadId === "") return;
+        if (chatViewPage.isBlocked) return;
+        zService.sendZaloSticker(chatViewPage.threadId, stickerId, cateId, type, chatViewPage.isGroup);
+    }
+
     function sendStickerFile(path) {
         if (!chatViewPage.threadId || chatViewPage.threadId === "") return;
         if (chatViewPage.isBlocked) return;
@@ -1637,6 +1644,7 @@ Page {
                 inputField.text = inputField.text + charStr
             }
             onStickerPicked: { chatViewPage.sendStickerFile(path); }
+            onZaloStickerPicked: { chatViewPage.sendZaloSticker(stickerId, cateId, type); }
             onStickerShopRequested:     { chatViewPage.stickerShopRequested = true; }
             onStickerSettingsRequested: { chatViewPage.stickerSettingsRequested = true; }
         },

@@ -1,5 +1,5 @@
 1
-840
+841
 AboutSheet.qml
 ActiveFrameCover.qml
 AttachPickerSheet.qml
@@ -840,3 +840,4 @@ sticker/StickerPackSheet.qml
 sticker/StickerSettingsPage.qml
 sticker/StickerShopPage.qml
 VoiceNoteSheet.qml
+sticker/ZaloStickerPanel.qml

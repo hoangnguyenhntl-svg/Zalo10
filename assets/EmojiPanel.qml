@@ -11,6 +11,7 @@ Container {
     signal stickerPicked(string path)
     signal stickerShopRequested()
     signal stickerSettingsRequested()
+    signal zaloStickerPicked(int stickerId, int cateId, int type)
 
     property real   pageWidth:       0
     property int    categoryIndex:   0
@@ -29,7 +30,7 @@ Container {
     function reloadPacks() {
         var list = stickerManager.enabledPacks();
         emojiPanel.packs = list;
-        if (emojiPanel.activePackId === "") return;
+        if (emojiPanel.activePackId === "" || emojiPanel.activePackId === "__zalo__") return;
         for (var i = 0; i < list.length; i++) {
             if (list[i].id === emojiPanel.activePackId) { stickerGrid.load(emojiPanel.activePackId); return; }
         }
@@ -74,6 +75,7 @@ Container {
         packs: emojiPanel.packs
         onEmojiTapped: { emojiPanel.showEmoji(); }
         onPackTapped: { emojiPanel.showPack(packId); }
+        onZaloTapped: { emojiPanel.activePackId = "__zalo__"; zaloPanel.activate(); }
         onShopTapped: { emojiPanel.stickerShopRequested(); }
         onSettingsTapped: { emojiPanel.stickerSettingsRequested(); }
     }
@@ -196,9 +198,16 @@ Container {
 
     StickerGrid {
         id: stickerGrid
-        visible: emojiPanel.activePackId !== ""
+        visible: emojiPanel.activePackId !== "" && emojiPanel.activePackId !== "__zalo__"
         isDark: emojiPanel.isDark
         onStickerTapped: { emojiPanel.stickerPicked(path); }
+    }
+
+    ZaloStickerPanel {
+        id: zaloPanel
+        visible: emojiPanel.activePackId === "__zalo__"
+        isDark: emojiPanel.isDark
+        onStickerTapped: { emojiPanel.zaloStickerPicked(stickerId, cateId, type); }
     }
 
 }
