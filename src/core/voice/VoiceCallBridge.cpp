@@ -237,10 +237,13 @@ void VoiceCallBridge::onEngineDisconnected()
     m_engineReady = false;
     m_buffer.clear();
     if (m_state != "idle") {
-        m_state = "idle";
-        m_tick.stop();
-        updateVideoMedia();
-        emit callEnded(QString::fromLatin1("engine_exited"), 0);
+        // Usually the engine is still running the call (it drops a client that stops reading).
+        // Reconnect: on connect it replays its current state, which keeps or ends the call screen.
+        // If it really is gone, connectEngine() gives up after its retries and failDial() ends the call.
+        qDebug() << "[Voice] engine connection lost during a call; reconnecting";
+        m_connectTries = 1;           // the process is (most likely) still there: don't start another
+        m_retry.start();
+        return;
     }
     emit changed();
 }
