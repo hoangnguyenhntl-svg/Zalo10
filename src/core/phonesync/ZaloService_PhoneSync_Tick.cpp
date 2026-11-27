@@ -234,7 +234,7 @@ void ZaloService::onPhoneSyncTick()
                     // Diagnostics for unknown phone types: JSON key names only, never values.
                     QString keys = QString::fromUtf8("text");
                     if (r.content.trimmed().startsWith(QChar('{')))
-                        keys = QStringList(jsonToMap(r.content.toUtf8()).keys()).join(",");
+                        keys = QString("json:%1 len %2").arg(psJsonKeys(r.content)).arg(r.content.size());
                     rt->typeKeys[r.type] = keys;
                 }
                 if (r.glb == "0" || r.content.isEmpty()) continue;

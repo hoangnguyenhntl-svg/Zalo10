@@ -11,6 +11,7 @@
 #include <QDir>
 #include <QFile>
 #include <QSettings>
+#include <QRegExp>
 #include <QDateTime>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -129,9 +130,98 @@ inline void psDropPending(sqlite3 *db, const QString &kind, const QString &short
     }
 }
 
+// Reads one field from JSON-like text without a full parse (a full jsonToMap() per row was slow on the
+// device, and the phone's non-text rows are not always strict JSON). Finds "key":"value", "key":123 and the
+// escaped form \"key\":\"value\" used when an object is nested as a string (e.g. "params":"{\"fileSize\":...}").
+// Returns an empty string when the key is absent.
+inline QString psField(const QString &c, const QString &key)
+{
+    for (int form = 0; form < 2; ++form) {
+        bool nested = (form == 1);
+        QString k = nested ? ("\\\"" + key + "\\\"") : ("\"" + key + "\"");
+        QString q = nested ? QString("\\\"") : QString("\"");
+        int from = 0;
+        while (true) {
+            int at = c.indexOf(k, from);
+            if (at < 0) break;
+            from = at + 1;
+            if (!nested && at > 0 && c[at - 1] == QChar('\\')) continue;   // that is the nested form
+            int i = at + k.size();
+            while (i < c.size() && c[i].isSpace()) i++;
+            if (i >= c.size() || c[i] != QChar(':')) continue;
+            i++;
+            while (i < c.size() && c[i].isSpace()) i++;
+            if (c.mid(i, q.size()) == q) {
+                i += q.size();
+                QString out;
+                while (i < c.size()) {
+                    if (nested) {
+                        if (c.mid(i, 2) == "\\\"") break;
+                        if (c[i] == QChar('\\') && i + 1 < c.size() && c[i + 1] == QChar('\\')) {
+                            // \\X inside a nested string: one level of escaping left
+                            QChar x = (i + 2 < c.size()) ? c[i + 2] : QChar();
+                            if (x == QChar('n')) out += QChar('\n');
+                            else if (x == QChar('u') && i + 6 < c.size()) { out += QChar(c.mid(i + 3, 4).toUShort(0, 16)); i += 7; continue; }
+                            else if (!x.isNull()) out += x;
+                            i += 3; continue;
+                        }
+                        if (c[i] == QChar('\\') && i + 1 < c.size()) { out += c[i + 1]; i += 2; continue; }
+                        out += c[i++];
+                    } else {
+                        if (c[i] == QChar('"')) break;
+                        if (c[i] == QChar('\\') && i + 1 < c.size()) {
+                            QChar x = c[i + 1];
+                            if (x == QChar('n')) out += QChar('\n');
+                            else if (x == QChar('t')) out += QChar('\t');
+                            else if (x == QChar('r')) {}
+                            else if (x == QChar('u') && i + 5 < c.size()) { out += QChar(c.mid(i + 2, 4).toUShort(0, 16)); i += 6; continue; }
+                            else out += x;
+                            i += 2; continue;
+                        }
+                        out += c[i++];
+                    }
+                }
+                return out;
+            }
+            int s = i;   // number or bare token
+            while (i < c.size() && (c[i].isDigit() || c[i] == QChar('-') || c[i] == QChar('.'))) i++;
+            return c.mid(s, i - s);
+        }
+    }
+    return QString();
+}
+
+// Key names found in JSON-like text (diagnostics only; never values).
+inline QString psJsonKeys(const QString &c)
+{
+    QRegExp rx("\\\\?\"([A-Za-z_][A-Za-z0-9_]{0,30})\\\\?\"\\s*:");
+    QStringList keys;
+    int pos = 0;
+    while ((pos = rx.indexIn(c, pos)) != -1 && keys.size() < 25) {
+        if (!keys.contains(rx.cap(1))) keys << rx.cap(1);
+        pos += rx.matchedLength();
+    }
+    return keys.join(",");
+}
+
+// {"normalUrl","thumbUrl","hdUrl"} as Zalo10 stores photos, or "" when the text has no http image URL.
+inline QString psPhotoJson(const QString &c)
+{
+    QString nu = psField(c, "normalUrl"), hd = psField(c, "hdUrl"), ori = psField(c, "oriUrl");
+    QString th = psField(c, "thumbUrl"), href = psField(c, "href"), thumb = psField(c, "thumb");
+    QString n = nu.startsWith("http") ? nu : (href.startsWith("http") ? href : (ori.startsWith("http") ? ori : hd));
+    QString h = hd.startsWith("http") ? hd : (ori.startsWith("http") ? ori : n);
+    QString t = th.startsWith("http") ? th : (thumb.startsWith("http") ? thumb : n);
+    if (!n.startsWith("http")) n = h.startsWith("http") ? h : t;
+    if (!n.startsWith("http")) return QString();
+    if (!h.startsWith("http")) h = n;
+    if (!t.startsWith("http")) t = n;
+    return QString("{\"normalUrl\":\"%1\",\"thumbUrl\":\"%2\",\"hdUrl\":\"%3\"}").arg(psEsc(n)).arg(psEsc(t)).arg(psEsc(h));
+}
+
 // Converts one phone ChatContent row into the (msgType, content) Zalo10 stores: 0 text, 2 photo,
 // 3 file/video, 4 call, 5 sticker, 6 link. The phone's numeric MsgType values are not documented, so
-// non-text rows are recognised by their JSON content (same shapes as the web protocol). Media that
+// non-text rows are recognised by their content (same field names as the web protocol). Media that
 // Zalo10 cannot show (voice, location, unknown) becomes a short readable label instead of being dropped.
 // Returns false to skip the row.
 inline bool psConvertRow(int phoneType, const QString &content, int &outType, QString &outContent, qint64 &stickerId)
@@ -145,9 +235,8 @@ inline bool psConvertRow(int phoneType, const QString &content, int &outType, QS
         outType = 0;
         outContent = content;
         if (isJson && (c.contains("\"normalUrl\"") || c.contains("\"thumbUrl\"") || c.contains("\"hdUrl\""))) {
-            QString ph = normalizePhotoContent(QVariantMap(), c);
-            outType = 2;
-            outContent = ph.isEmpty() ? content : ph;
+            QString ph = psPhotoJson(c);
+            if (!ph.isEmpty()) { outType = 2; outContent = ph; }
         }
         return true;
     }
@@ -157,20 +246,15 @@ inline bool psConvertRow(int phoneType, const QString &content, int &outType, QS
         outContent = content;
         return true;
     }
-    QVariantMap cm = jsonToMap(c.toUtf8());
-    if (cm.isEmpty()) return false;
-    QVariant pv = cm.value("params");
-    QVariantMap params = (pv.type() == QVariant::String) ? jsonToMap(pv.toString().toUtf8()) : pv.toMap();
-    QString action = cm.value("action").toString().toLower();
-    QString href   = cm.value("href").toString();
+    QString action = psField(c, "action").toLower();
+    QString href   = psField(c, "href");
     QString lhref  = href.toLower();
-    QString title  = cm.value("title").toString();
-    QString desc   = cm.value("description").toString();
+    QString title  = psField(c, "title");
+    QString desc   = psField(c, "description");
 
     // sticker: {id, catId, type}
-    qint64 sid = cm.value("id").toString().toLongLong();
-    if (sid == 0) sid = cm.value("id").toLongLong();
-    if (sid > 0 && href.isEmpty() && (cm.contains("catId") || cm.contains("cateId") || cm.contains("catid"))) {
+    qint64 sid = psField(c, "id").toLongLong();
+    if (sid > 0 && href.isEmpty() && (c.contains("catId") || c.contains("cateId") || c.contains("catid"))) {
         stickerId = sid;
         outType = 5;
         outContent = QString("{\"stickerId\":%1}").arg(sid);
@@ -179,8 +263,8 @@ inline bool psConvertRow(int phoneType, const QString &content, int &outType, QS
     // call log: {action:"recommened.calltime"/"recommened.misscall", params:{calltype, duration}}
     if (action.contains("call")) {
         QString result = action.contains("misscall") ? "missed" : "ended";
-        QString kind   = (params.value("calltype").toInt() == 1) ? "video" : "voice";
-        qint64  dur    = params.value("duration").toString().toLongLong();
+        QString kind   = (psField(c, "calltype").toInt() == 1) ? "video" : "voice";
+        qint64  dur    = psField(c, "duration").toLongLong();
         outType = 4;
         outContent = QString("{\"callResult\":\"%1\",\"callKind\":\"%2\",\"duration\":%3}").arg(result).arg(kind).arg(dur);
         return true;
@@ -189,7 +273,7 @@ inline bool psConvertRow(int phoneType, const QString &content, int &outType, QS
     if (action.contains("link")) {
         outType = 6;
         outContent = QString("{\"linkTitle\":\"%1\",\"linkDesc\":\"%2\",\"linkHref\":\"%3\",\"linkThumb\":\"%4\"}")
-                         .arg(psEsc(title)).arg(psEsc(desc)).arg(psEsc(href)).arg(psEsc(cm.value("thumb").toString()));
+                         .arg(psEsc(title)).arg(psEsc(desc)).arg(psEsc(href)).arg(psEsc(psField(c, "thumb")));
         return true;
     }
     // voice note
@@ -199,14 +283,13 @@ inline bool psConvertRow(int phoneType, const QString &content, int &outType, QS
         return true;
     }
     // file / video: {title, href, params:{fileSize, fileExt}} or a video href
-    bool isVideo = lhref.contains(".mp4") || params.contains("video_width") || params.contains("videoWidth");
-    bool isFile  = params.contains("fileSize") || params.contains("fileExt") || cm.contains("fileName") || cm.contains("fileSize");
+    bool isVideo = lhref.contains(".mp4") || c.contains("video_width") || c.contains("videoWidth");
+    bool isFile  = c.contains("fileSize") || c.contains("fileExt") || c.contains("\"fileName\"");
     if ((isFile || isVideo) && href.startsWith("http")) {
-        QString name = cm.value("fileName").toString();
+        QString name = psField(c, "fileName");
         if (name.isEmpty()) name = title;
         if (name.isEmpty()) name = isVideo ? QString("video.mp4") : href.section('/', -1).section('?', 0, 0);
-        qint64 size = params.value("fileSize").toString().toLongLong();
-        if (size == 0) size = cm.value("fileSize").toString().toLongLong();
+        qint64 size = psField(c, "fileSize").toLongLong();
         outType = 3;
         outContent = QString("{\"fileName\":\"%1\",\"href\":\"%2\"").arg(psEsc(name)).arg(psEsc(href));
         if (size > 0) outContent += QString(",\"fileSize\":%1").arg(size);
@@ -214,22 +297,26 @@ inline bool psConvertRow(int phoneType, const QString &content, int &outType, QS
         return true;
     }
     // photo
-    QString ph = normalizePhotoContent(QVariantMap(), c);
-    if (ph != c && ph.startsWith("{\"normalUrl\":\"http")) {
+    QString ph = psPhotoJson(c);
+    if (!ph.isEmpty()) {
         outType = 2;
         outContent = ph;
         return true;
     }
     // location
-    if (cm.contains("lat") || cm.contains("latitude") || params.contains("lat") || params.contains("latitude")) {
+    if (c.contains("\"lat") || c.contains("latitude")) {
         outType = 0;
         outContent = QString::fromUtf8("[Location]");
         return true;
     }
+    // anything else with readable text
     outType = 0;
-    if (!title.isEmpty())      outContent = title;
-    else if (!desc.isEmpty())  outContent = desc;
-    else                       outContent = QString::fromUtf8("[Attachment]");
+    const char *textKeys[] = { "title", "description", "msg", "message", "text", "content", 0 };
+    for (int i = 0; textKeys[i]; ++i) {
+        QString v = psField(c, QString::fromLatin1(textKeys[i])).trimmed();
+        if (!v.isEmpty() && !v.startsWith(QChar('{')) && !v.startsWith(QChar('['))) { outContent = v; return true; }
+    }
+    outContent = QString::fromUtf8("[Attachment]");
     return true;
 }
 

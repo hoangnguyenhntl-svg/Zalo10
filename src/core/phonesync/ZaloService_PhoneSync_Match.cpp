@@ -145,6 +145,8 @@ int ZaloService::phoneSyncAssign(const QString &kind, const QString &shortId, co
     }
     int imported = 0;
     QSet<qint64> stickers;
+    QMap<int, int> typeSeen, typeOut;     // diagnostics, as in onPhoneSyncTick()
+    QMap<int, QString> typeKeys;
     sqlite3_stmt *ins = 0;
     if (sqlite3_prepare_v2(m_db, psInsertSql(), -1, &ins, 0) != SQLITE_OK) { sqlite3_close(part); return -1; }
     sqlite3_exec(m_db, "BEGIN", 0, 0, 0);
@@ -162,6 +164,10 @@ int ZaloService::phoneSyncAssign(const QString &kind, const QString &shortId, co
             QString content = c ? QString::fromUtf8((const char *)c) : QString();
 
             if (glb.isEmpty() || glb == "0" || content.isEmpty()) continue;
+            typeSeen[type]++;
+            if (!typeKeys.contains(type))
+                typeKeys[type] = content.trimmed().startsWith(QChar('{'))
+                    ? QString("json:%1 len %2").arg(psJsonKeys(content)).arg(content.size()) : QString("text");
             if (cleared > 0 && ts <= cleared) continue;
             if (isMessageDeletedForMe(glb)) continue;
             int outType = 0; QString outContent; qint64 stk = 0;
@@ -174,8 +180,10 @@ int ZaloService::phoneSyncAssign(const QString &kind, const QString &shortId, co
             if (sid.isEmpty()) { sid = sender; sname = QString::fromUtf8("Member ") + sender; }
             else if (sname.isEmpty()) sname = memberDisplayName(sid);
 
-            if (psInsertMessage(m_db, ins, glb, threadId, outContent, sid, sname, ts, isMine, isGroup, outType, cli))
+            if (psInsertMessage(m_db, ins, glb, threadId, outContent, sid, sname, ts, isMine, isGroup, outType, cli)) {
                 imported++;
+                typeOut[outType]++;
+            }
         }
         sqlite3_finalize(st);
     }
@@ -188,6 +196,14 @@ int ZaloService::phoneSyncAssign(const QString &kind, const QString &shortId, co
     QList<qint64> ids = stickers.toList();
     for (int i = 0; i < ids.size() && i < 150; ++i) downloadSticker(QString::number(ids[i]));
 
+    {
+        QString seen, out;
+        for (QMap<int,int>::const_iterator it = typeSeen.constBegin(); it != typeSeen.constEnd(); ++it)
+            seen += QString("%1:%2[%3] ").arg(it.key()).arg(it.value()).arg(typeKeys.value(it.key()));
+        for (QMap<int,int>::const_iterator it = typeOut.constBegin(); it != typeOut.constEnd(); ++it)
+            out += QString("%1:%2 ").arg(it.key()).arg(it.value());
+        qDebug() << "[PhoneSync] manual match phone types:" << seen << "-> msgType:" << out;
+    }
     qDebug() << "[PhoneSync] manual match:" << (isGroup ? "group" : "1-1") << "rows imported=" << imported;
     if (imported > 0) emit historySynced(imported);
     return imported;
