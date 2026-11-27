@@ -90,6 +90,7 @@ SOURCES += \
     src/core/network/ZaloService_Network_SessionKey.cpp \
     src/core/phonesync/ZaloService_PhoneSync_Flow.cpp \
     src/core/phonesync/ZaloService_PhoneSync_Tick.cpp \
+    src/core/phonesync/ZaloService_PhoneSync_Match.cpp \
     src/core/websocket/ZaloService_WebSocket_Dispatch.cpp \
     src/core/websocket/ZaloService_WebSocket_Events.cpp \
     src/core/websocket/ZaloService_WebSocket_Frames.cpp \

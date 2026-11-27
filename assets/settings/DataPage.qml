@@ -8,6 +8,19 @@ Page {
     property variant sheet
     titleBar: SettingsTitleBar { heading: "Data & Backup" }
 
+    // Conversations a phone sync could not match automatically (zService.phoneSyncUnmatched()).
+    property int unmatchedCount: 0
+    function refreshUnmatched() {
+        page.unmatchedCount = zService.phoneSyncUnmatched().length;
+    }
+    function openMatch() {
+        var p = matchDef.createObject();
+        if (!p) return;
+        p.dataPage = page;
+        page.sheet.pushPage(p);
+    }
+    onCreationCompleted: { page.refreshUnmatched(); }
+
     // Shortcut entry (app menu / Chats tab, via SettingsSheet.openPhoneSync()).
     function askPhoneSync() {
         if (zService.isPhoneSyncing()) phoneSyncProgressDialog.show();
@@ -48,8 +61,14 @@ Page {
                 text: "Sync Messages from Phone"
                 description: "Brings older messages from the Zalo app on your phone into Zalo10. Your phone will ask you to confirm. "
                     + "Conversations are matched using messages Zalo10 has already received, so run it again after a few days of use to bring in more. "
-                    + "Only text messages are imported (photos, stickers and files are not)."
+                    + "Text, photos, files, links, calls and stickers are imported; voice notes and locations appear as a short label."
                 onClicked: { phoneSyncConfirm.show(); }
+            }
+            SettingsButtonRow {
+                visible: page.unmatchedCount > 0
+                text: "Match Conversations (" + page.unmatchedCount + ")"
+                description: "Conversations from your phone that could not be matched automatically. Choose the friend or group each one belongs to and its messages are imported."
+                onClicked: { page.openMatch(); }
             }
         }
     }
@@ -109,6 +128,8 @@ Page {
             button.enabled: true
         },
 
+        ComponentDefinition { id: matchDef; source: "asset:///settings/PhoneSyncMatchPage.qml" },
+
         SystemDialog {
             id: phoneSyncConfirm
             title: "Sync Messages from Phone"
@@ -146,6 +167,7 @@ Page {
                 phoneSyncProgressDialog.statusMessage = text;
             }
             onPhoneSyncFinished: {
+                page.refreshUnmatched();
                 phoneSyncProgressDialog.cancel();
                 phoneSyncDoneToast.body = message;
                 phoneSyncDoneToast.show();

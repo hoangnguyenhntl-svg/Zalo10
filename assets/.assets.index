@@ -1,5 +1,5 @@
 1
-838
+840
 AboutSheet.qml
 ActiveFrameCover.qml
 AttachPickerSheet.qml
@@ -825,6 +825,8 @@ settings/CachePage.qml
 settings/DataPage.qml
 settings/GeneralPage.qml
 settings/NotificationsPage.qml
+settings/PhoneSyncMatchPage.qml
+settings/PhoneSyncPickPage.qml
 settings/SettingsButtonRow.qml
 settings/SettingsTitleBar.qml
 settings/SettingsToggleRow.qml

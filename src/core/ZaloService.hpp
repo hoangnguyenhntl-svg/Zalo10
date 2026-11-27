@@ -207,6 +207,13 @@ public:
     Q_INVOKABLE void startPhoneSync();
     Q_INVOKABLE void cancelPhoneSync();
     Q_INVOKABLE bool isPhoneSyncing() const;
+    // Phone-sync conversations that could not be matched automatically (rows kept in phone_sync_pending):
+    // [{kind "u"/"g", shortId, isGroup, count, lastTs, preview}]. phoneSyncAssign() maps one to a friend or
+    // group, imports its rows and returns how many were imported (-1 on error).
+    Q_INVOKABLE QVariantList phoneSyncUnmatched();
+    Q_INVOKABLE QVariantList phoneSyncCandidates(bool isGroup) const;
+    Q_INVOKABLE int phoneSyncAssign(const QString &kind, const QString &shortId, const QString &threadId);
+    Q_INVOKABLE void phoneSyncDismiss(const QString &kind, const QString &shortId);
     Q_INVOKABLE QVariantMap getThreadLastMessages() const;
     // Chats tab: one entry per 1-1 conversation that has at least one stored message (threadId, name,
     // avatar url, localAvatar). Read from the local database only, no network.

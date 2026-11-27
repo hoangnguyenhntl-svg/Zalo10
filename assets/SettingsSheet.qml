@@ -15,6 +15,15 @@ Sheet {
         settingsNav.push(p);
     }
 
+    // Sub-pages of a category (phone-sync matching).
+    function pushPage(p) {
+        p.sheet = settingsSheetRoot;
+        settingsNav.push(p);
+    }
+    function popPage() {
+        if (settingsNav.count() > 1) settingsNav.pop();
+    }
+
     // Shortcut from the app menu / Chats tab: open Data & Backup and ask to start phone sync.
     function openPhoneSync() {
         while (settingsNav.count() > 1) settingsNav.pop();

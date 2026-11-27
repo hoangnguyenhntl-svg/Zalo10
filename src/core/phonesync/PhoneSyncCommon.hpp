@@ -57,6 +57,190 @@ struct PsPart {
     PsPart() : isGroup(false), apiRows(0) {}
 };
 
+// ---- shared by the automatic import (Tick) and the manual matching (Match) ----
+
+inline QString psEsc(const QString &s)
+{
+    QString e = s;
+    e.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
+    return e;
+}
+
+inline QString psQueryString(sqlite3 *db, const char *sql, const QString &arg)
+{
+    QString out;
+    sqlite3_stmt *st = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, 0) == SQLITE_OK) {
+        if (!arg.isNull()) sqlite3_bind_text(st, 1, arg.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char *c = sqlite3_column_text(st, 0);
+            if (c) out = QString::fromUtf8((const char *)c);
+        }
+        sqlite3_finalize(st);
+    }
+    return out;
+}
+
+// phone_sync_alias: short phone id -> Zalo10 id. phone_sync_pending: rows of conversations that could not
+// be matched automatically, kept so the user can assign them by hand (Settings > Data & Backup).
+inline void psEnsureTables(sqlite3 *db)
+{
+    sqlite3_exec(db,
+        "CREATE TABLE IF NOT EXISTS phone_sync_alias ("
+        "kind TEXT NOT NULL, shortId TEXT NOT NULL, longId TEXT NOT NULL, name TEXT, "
+        "PRIMARY KEY(kind, shortId))", 0, 0, 0);
+    sqlite3_exec(db,
+        "CREATE TABLE IF NOT EXISTS phone_sync_pending ("
+        "kind TEXT NOT NULL, shortId TEXT NOT NULL, glb TEXT NOT NULL, cli TEXT, sender TEXT, "
+        "ts INTEGER, type INTEGER, content TEXT, PRIMARY KEY(kind, shortId, glb))", 0, 0, 0);
+}
+
+// Converts one phone ChatContent row into the (msgType, content) Zalo10 stores: 0 text, 2 photo,
+// 3 file/video, 4 call, 5 sticker, 6 link. The phone's numeric MsgType values are not documented, so
+// non-text rows are recognised by their JSON content (same shapes as the web protocol). Media that
+// Zalo10 cannot show (voice, location, unknown) becomes a short readable label instead of being dropped.
+// Returns false to skip the row.
+inline bool psConvertRow(int phoneType, const QString &content, int &outType, QString &outContent, qint64 &stickerId)
+{
+    stickerId = 0;
+    QString c = content.trimmed();
+    if (c.isEmpty()) return false;
+    bool isJson = c.startsWith(QChar('{'));
+
+    if (phoneType == 0) {
+        outType = 0;
+        outContent = content;
+        if (isJson && (c.contains("\"normalUrl\"") || c.contains("\"thumbUrl\"") || c.contains("\"hdUrl\""))) {
+            QString ph = normalizePhotoContent(QVariantMap(), c);
+            outType = 2;
+            outContent = ph.isEmpty() ? content : ph;
+        }
+        return true;
+    }
+
+    if (!isJson) {                        // media type with a plain-text body (e.g. a bare link)
+        outType = 0;
+        outContent = content;
+        return true;
+    }
+    QVariantMap cm = jsonToMap(c.toUtf8());
+    if (cm.isEmpty()) return false;
+    QVariant pv = cm.value("params");
+    QVariantMap params = (pv.type() == QVariant::String) ? jsonToMap(pv.toString().toUtf8()) : pv.toMap();
+    QString action = cm.value("action").toString().toLower();
+    QString href   = cm.value("href").toString();
+    QString lhref  = href.toLower();
+    QString title  = cm.value("title").toString();
+    QString desc   = cm.value("description").toString();
+
+    // sticker: {id, catId, type}
+    qint64 sid = cm.value("id").toString().toLongLong();
+    if (sid == 0) sid = cm.value("id").toLongLong();
+    if (sid > 0 && href.isEmpty() && (cm.contains("catId") || cm.contains("cateId") || cm.contains("catid"))) {
+        stickerId = sid;
+        outType = 5;
+        outContent = QString("{\"stickerId\":%1}").arg(sid);
+        return true;
+    }
+    // call log: {action:"recommened.calltime"/"recommened.misscall", params:{calltype, duration}}
+    if (action.contains("call")) {
+        QString result = action.contains("misscall") ? "missed" : "ended";
+        QString kind   = (params.value("calltype").toInt() == 1) ? "video" : "voice";
+        qint64  dur    = params.value("duration").toString().toLongLong();
+        outType = 4;
+        outContent = QString("{\"callResult\":\"%1\",\"callKind\":\"%2\",\"duration\":%3}").arg(result).arg(kind).arg(dur);
+        return true;
+    }
+    // link preview: {action:"recommened.link", title, description, href, thumb}
+    if (action.contains("link")) {
+        outType = 6;
+        outContent = QString("{\"linkTitle\":\"%1\",\"linkDesc\":\"%2\",\"linkHref\":\"%3\",\"linkThumb\":\"%4\"}")
+                         .arg(psEsc(title)).arg(psEsc(desc)).arg(psEsc(href)).arg(psEsc(cm.value("thumb").toString()));
+        return true;
+    }
+    // voice note
+    if (action.contains("voice") || lhref.contains(".aac") || lhref.contains(".amr") || lhref.contains(".m4a")) {
+        outType = 0;
+        outContent = QString::fromUtf8("[Voice message]");
+        return true;
+    }
+    // file / video: {title, href, params:{fileSize, fileExt}} or a video href
+    bool isVideo = lhref.contains(".mp4") || params.contains("video_width") || params.contains("videoWidth");
+    bool isFile  = params.contains("fileSize") || params.contains("fileExt") || cm.contains("fileName") || cm.contains("fileSize");
+    if ((isFile || isVideo) && href.startsWith("http")) {
+        QString name = cm.value("fileName").toString();
+        if (name.isEmpty()) name = title;
+        if (name.isEmpty()) name = isVideo ? QString("video.mp4") : href.section('/', -1).section('?', 0, 0);
+        qint64 size = params.value("fileSize").toString().toLongLong();
+        if (size == 0) size = cm.value("fileSize").toString().toLongLong();
+        outType = 3;
+        outContent = QString("{\"fileName\":\"%1\",\"href\":\"%2\"").arg(psEsc(name)).arg(psEsc(href));
+        if (size > 0) outContent += QString(",\"fileSize\":%1").arg(size);
+        outContent += "}";
+        return true;
+    }
+    // photo
+    QString ph = normalizePhotoContent(QVariantMap(), c);
+    if (ph != c && ph.startsWith("{\"normalUrl\":\"http")) {
+        outType = 2;
+        outContent = ph;
+        return true;
+    }
+    // location
+    if (cm.contains("lat") || cm.contains("latitude") || params.contains("lat") || params.contains("latitude")) {
+        outType = 0;
+        outContent = QString::fromUtf8("[Location]");
+        return true;
+    }
+    outType = 0;
+    if (!title.isEmpty())      outContent = title;
+    else if (!desc.isEmpty())  outContent = desc;
+    else                       outContent = QString::fromUtf8("[Attachment]");
+    return true;
+}
+
+// Short label for previews (manual matching list).
+inline QString psPreviewText(int outType, const QString &outContent)
+{
+    switch (outType) {
+    case 2: return QString::fromUtf8("[Photo]");
+    case 3: return QString::fromUtf8("[File]");
+    case 4: return QString::fromUtf8("[Call]");
+    case 5: return QString::fromUtf8("[Sticker]");
+    case 6: return QString::fromUtf8("[Link]");
+    default: break;
+    }
+    QString t = outContent.simplified();
+    if (t.size() > 80) t = t.left(77) + "...";
+    return t;
+}
+
+// INSERT OR IGNORE one converted row into `messages`. Returns true if a new row was written.
+inline bool psInsertMessage(sqlite3 *db, sqlite3_stmt *ins, const QString &glb, const QString &threadId,
+                            const QString &content, const QString &sid, const QString &sname, qint64 tsMs,
+                            bool isMine, bool isGroup, int msgType, const QString &cli)
+{
+    sqlite3_reset(ins);
+    sqlite3_bind_text(ins, 1, glb.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 2, threadId.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 3, content.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 4, sid.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 5, sname.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 6, QString::number((qlonglong)tsMs).toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int (ins, 7, isMine ? 1 : 0);
+    sqlite3_bind_int (ins, 8, isGroup ? 1 : 0);
+    sqlite3_bind_int (ins, 9, msgType);
+    sqlite3_bind_text(ins, 10, cli.toUtf8().constData(), -1, SQLITE_TRANSIENT);
+    sqlite3_step(ins);
+    return sqlite3_changes(db) > 0;
+}
+
+inline const char *psInsertSql()
+{
+    return "INSERT OR IGNORE INTO messages (msgId, threadId, content, senderId, dName, ts, isMine, isGroup, msgType, cliMsgId) "
+           "VALUES (?,?,?,?,?,?,?,?,?,?)";
+}
+
 class PsDecodeThread : public QThread {
 public:
     QByteArray    crypt;
@@ -268,8 +452,14 @@ struct PhoneSyncRuntime {
     QMap<QString, qint64>  clearedAt;
     sqlite3_stmt   *ins;
     sqlite3_stmt   *find;
+    sqlite3_stmt   *pend;         // INSERT into phone_sync_pending (unmatched conversations)
     int             imported;
+    int             staged;       // rows kept for manual matching
     QSet<QString>   importedThreads;
+    QSet<qint64>    stickers;     // sticker ids seen, downloaded once at the end
+    QMap<int, int>  typeSeen;     // diagnostics: phone MsgType -> rows
+    QMap<int, int>  typeOut;      // diagnostics: Zalo10 msgType written -> rows
+    QMap<int, QString> typeKeys;  // diagnostics: JSON keys (no values) of the first row per phone MsgType
 
     QString         dlUrl;
     int             dlVariant;
@@ -280,7 +470,7 @@ struct PhoneSyncRuntime {
     PsRawHttpsThread *rawThread;
 
     PhoneSyncRuntime() : rsaThread(0), decodeThread(0), rsa(0), pullReply(0), dlReply(0), timer(0), tick(0),
-        stage(0), cancelled(false), phase(0), pi(0), ri(0), totalRows(0), doneRows(0), ins(0), find(0), imported(0),
+        stage(0), cancelled(false), phase(0), pi(0), ri(0), totalRows(0), doneRows(0), ins(0), find(0), pend(0), imported(0), staged(0),
         dlVariant(0), dlRedirects(0), dlRound(0), dlShort(0), rawTried(false), rawThread(0) {}
 };
 
@@ -292,6 +482,7 @@ static inline void psCleanup(PhoneSyncRuntime *rt, sqlite3 *db)
     if (rt->dlReply)   { rt->dlReply->abort();   rt->dlReply->deleteLater();   rt->dlReply = 0; }
     if (rt->ins)  { sqlite3_finalize(rt->ins);  rt->ins = 0; }
     if (rt->find) { sqlite3_finalize(rt->find); rt->find = 0; }
+    if (rt->pend) { sqlite3_finalize(rt->pend); rt->pend = 0; }
     if (rt->rsa)  { PhoneSyncCore::rsaFree(rt->rsa); rt->rsa = 0; }
     (void)db;
 }
