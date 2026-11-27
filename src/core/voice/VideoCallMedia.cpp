@@ -6,6 +6,7 @@
 
 #include <QFile>
 #include <QMutexLocker>
+#include <QElapsedTimer>
 #include <QStringList>
 #include <QDebug>
 
@@ -15,7 +16,10 @@
 namespace {
 const int kReadCap     = 512 * 1024;   // the camera library's own per-frame buffer size
 const int kRgbaCap     = 480 * 480 * 4; // decoder output is scaled to at most 480 px per side
-const int kMaxQueue    = 6;            // decode jobs per stream before we start dropping
+// Frames waiting per stream before the backlog is dropped. Remote video arrives in bursts (network
+// jitter, the engine's 12 ms send pacing), so give it room; the preview may just skip.
+const int kRemoteQueue  = 14;
+const int kPreviewQueue = 2;
 
 // Annex B: call fn(type, start, end) for each NAL unit (start = first byte after the start code).
 struct Nal { int type; int codeAt; int start; };
@@ -59,6 +63,7 @@ VideoCallMedia::VideoCallMedia(QObject *parent)
     , m_camOpen(0), m_camRead(0), m_camWidth(0), m_camHeight(0), m_camStage(0), m_camClose(0)
     , m_cam(0), m_front(true)
     , m_decoder(0)
+    , m_preview(0)
     , m_camFrames(0), m_camKeys(0), m_camBytes(0), m_camErrors(0), m_paramPrepends(0)
     , m_rxFrames(0), m_rxKeys(0), m_rxShown(0), m_rxErrors(0), m_localShown(0)
     , m_rxW(0), m_rxH(0), m_camW(0), m_camH(0)
@@ -71,12 +76,14 @@ VideoCallMedia::VideoCallMedia(QObject *parent)
 VideoCallMedia::~VideoCallMedia()
 {
     stop();
-    if (m_decoder) {
-        m_decoder->stopThread();
-        m_decoder->wait(2000);
-        delete m_decoder;
-        m_decoder = 0;
+    VideoDecodeThread *threads[2] = { m_decoder, m_preview };
+    for (int i = 0; i < 2; ++i) {
+        if (!threads[i]) continue;
+        threads[i]->stopThread();
+        threads[i]->wait(2000);
+        delete threads[i];
     }
+    m_decoder = m_preview = 0;
     // The libraries stay loaded until exit: FFmpeg/camapi keep internal state we don't control.
 }
 
@@ -107,11 +114,18 @@ bool VideoCallMedia::load(const QString &engineDir)
     VideoDecodeThread::DecCloseFn dClose = (VideoDecodeThread::DecCloseFn) resolve(m_vidLib, "q10_decoder_close", missing);
 
     if (dOpen && dFrame && dClose) {
-        m_decoder = new VideoDecodeThread(dOpen, dFrame, dClose);
-        connect(m_decoder, SIGNAL(decoded(int,QByteArray,int,int)), this, SLOT(onDecoded(int,QByteArray,int,int)),
-                Qt::QueuedConnection);
-        connect(m_decoder, SIGNAL(decodeError(int)), this, SLOT(onDecodeError(int)), Qt::QueuedConnection);
-        m_decoder->start(QThread::LowPriority);
+        m_decoder = new VideoDecodeThread(0, kRemoteQueue, dOpen, dFrame, dClose);
+        m_preview = new VideoDecodeThread(1, kPreviewQueue, dOpen, dFrame, dClose);
+        VideoDecodeThread *threads[2] = { m_decoder, m_preview };
+        for (int i = 0; i < 2; ++i) {
+            connect(threads[i], SIGNAL(decoded(int,QByteArray,int,int)), this, SLOT(onDecoded(int,QByteArray,int,int)),
+                    Qt::QueuedConnection);
+            connect(threads[i], SIGNAL(decodeError(int)), this, SLOT(onDecodeError(int)), Qt::QueuedConnection);
+        }
+        // The engine (audio) and the UI also need CPU: the picture we watch at normal priority,
+        // our own small preview only when nothing else wants the CPU.
+        m_decoder->start(QThread::NormalPriority);
+        m_preview->start(QThread::LowestPriority);
     }
     m_loaded = (m_decoder != 0);
     qDebug() << "[Video] libraries loaded: decoder=" << (m_decoder != 0)
@@ -128,12 +142,14 @@ void VideoCallMedia::start()
     m_loggedFirstCam = m_loggedFirstRx = false;
     m_paramSets.clear();
     if (m_decoder) m_decoder->reset();
+    if (m_preview) m_preview->reset();
 }
 
 void VideoCallMedia::stop()
 {
     stopCamera();
     if (m_decoder) m_decoder->reset();
+    if (m_preview) m_preview->reset();
     const bool hadRemote = m_remoteImage.isValid();
     const bool hadLocal = m_localImage.isValid();
     m_remoteImage = QVariant();
@@ -142,13 +158,15 @@ void VideoCallMedia::stop()
     if (hadLocal) emit localImageChanged();
 }
 
-QString VideoCallMedia::counters() const
+QString VideoCallMedia::counters()
 {
     return QString("cam_frames=%1 cam_keys=%2 cam_kbytes=%3 cam_errors=%4 cam_size=%5x%6 param_prepends=%7 "
                    "rx_frames=%8 rx_keys=%9 rx_shown=%10 rx_errors=%11 rx_size=%12x%13 preview_shown=%14")
         .arg(m_camFrames).arg(m_camKeys).arg(m_camBytes / 1024).arg(m_camErrors).arg(m_camW).arg(m_camH)
         .arg(m_paramPrepends).arg(m_rxFrames).arg(m_rxKeys).arg(m_rxShown).arg(m_rxErrors)
-        .arg(m_rxW).arg(m_rxH).arg(m_localShown);
+        .arg(m_rxW).arg(m_rxH).arg(m_localShown)
+        + " remote_dec[" + (m_decoder ? m_decoder->counters() : QString()) + "]"
+        + " preview_dec[" + (m_preview ? m_preview->counters() : QString()) + "]";
 }
 
 // ---------------------------------------------------------------- remote stream
@@ -162,7 +180,7 @@ void VideoCallMedia::pushRemote(bool key, const QByteArray &h264)
         m_loggedFirstRx = true;
         qDebug() << "[Video] first remote frame: bytes=" << h264.size() << "key=" << key << "head=" << hexHead(h264);
     }
-    if (!m_decoder->push(0, key, h264))
+    if (!m_decoder->push(key, h264))
         emit keyframeNeeded();
 }
 
@@ -293,16 +311,18 @@ void VideoCallMedia::pollCamera()
         m_camBytes += out.size();
         if (isKey) m_camKeys++;
         emit localFrameEncoded(isKey, out);
-        if (m_decoder) m_decoder->push(1, isKey, out);
+        if (m_preview) m_preview->push(isKey, out);
     }
 }
 
 // ---------------------------------------------------------------- decode thread
 
-VideoDecodeThread::VideoDecodeThread(DecOpenFn open, DecFrameFn frame, DecCloseFn close, QObject *parent)
-    : QThread(parent), m_open(open), m_frame(frame), m_close(close), m_quit(false), m_reset(false)
+VideoDecodeThread::VideoDecodeThread(int which, int maxQueue, DecOpenFn open, DecFrameFn frame, DecCloseFn close,
+                                     QObject *parent)
+    : QThread(parent), m_which(which), m_maxQueue(maxQueue), m_open(open), m_frame(frame), m_close(close)
+    , m_quit(false), m_reset(false), m_waitKey(true)
+    , m_decoded(0), m_dropped(0), m_overflows(0), m_msTotal(0), m_msMax(0)
 {
-    m_waitKey[0] = m_waitKey[1] = true;
 }
 
 VideoDecodeThread::~VideoDecodeThread()
@@ -311,26 +331,26 @@ VideoDecodeThread::~VideoDecodeThread()
     wait(2000);
 }
 
-bool VideoDecodeThread::push(int which, bool key, const QByteArray &h264)
+bool VideoDecodeThread::push(bool key, const QByteArray &h264)
 {
     QMutexLocker lock(&m_mutex);
-    if (m_waitKey[which]) {
-        if (!key) return false;                   // still waiting: ask (again) for a key frame
-        m_waitKey[which] = false;
+    if (m_waitKey) {
+        if (!key) { m_dropped++; return false; }  // still waiting: ask (again) for a key frame
+        m_waitKey = false;
     }
-    int queued = 0;
-    for (int i = 0; i < m_jobs.size(); ++i)
-        if (m_jobs[i].which == which) queued++;
-    if (queued >= kMaxQueue) {
-        // Too slow to keep up: drop this stream's backlog and restart at the next key frame.
-        for (int i = m_jobs.size() - 1; i >= 0; --i)
-            if (m_jobs[i].which == which) m_jobs.removeAt(i);
-        if (!key) {
-            m_waitKey[which] = true;
-            return false;
-        }
+    if (key && !m_jobs.isEmpty()) {
+        // A key frame makes everything queued before it unnecessary: catch up at once.
+        m_dropped += m_jobs.size();
+        m_jobs.clear();
+    } else if (m_jobs.size() >= m_maxQueue) {
+        // Too slow to keep up: drop the backlog and restart at the next key frame.
+        m_overflows++;
+        m_dropped += m_jobs.size() + 1;
+        m_jobs.clear();
+        m_waitKey = true;
+        return false;
     }
-    Job j; j.which = which; j.key = key; j.data = h264;
+    Job j; j.key = key; j.data = h264;
     m_jobs.append(j);
     m_wake.wakeOne();
     return true;
@@ -341,7 +361,8 @@ void VideoDecodeThread::reset()
     QMutexLocker lock(&m_mutex);
     m_jobs.clear();
     m_reset = true;
-    m_waitKey[0] = m_waitKey[1] = true;
+    m_waitKey = true;
+    m_decoded = m_dropped = m_overflows = m_msTotal = m_msMax = 0;
     m_wake.wakeOne();
 }
 
@@ -353,10 +374,19 @@ void VideoDecodeThread::stopThread()
     m_wake.wakeOne();
 }
 
+QString VideoDecodeThread::counters()
+{
+    QMutexLocker lock(&m_mutex);
+    return QString("decoded=%1 dropped=%2 overflows=%3 avg_ms=%4 max_ms=%5")
+        .arg(m_decoded).arg(m_dropped).arg(m_overflows)
+        .arg(m_decoded > 0 ? m_msTotal / m_decoded : 0).arg(m_msMax);
+}
+
 void VideoDecodeThread::run()
 {
-    void *dec[2] = { 0, 0 };
+    void *dec = 0;
     QByteArray rgba(kRgbaCap, '\0');
+    QElapsedTimer timer;
     for (;;) {
         Job job;
         bool doReset = false;
@@ -373,27 +403,33 @@ void VideoDecodeThread::run()
             }
         }
         if (doReset) {
-            for (int i = 0; i < 2; ++i)
-                if (dec[i]) { m_close(dec[i]); dec[i] = 0; }
+            if (dec) { m_close(dec); dec = 0; }
             continue;
         }
-        if (!dec[job.which]) dec[job.which] = m_open();
-        if (!dec[job.which]) { emit decodeError(job.which); continue; }
+        if (!dec) dec = m_open();
+        if (!dec) { emit decodeError(m_which); continue; }
         int w = 0, h = 0;
-        int n = m_frame(dec[job.which], job.data.constData(), job.data.size(), rgba.data(), rgba.size(), &w, &h);
+        timer.start();
+        int n = m_frame(dec, job.data.constData(), job.data.size(), rgba.data(), rgba.size(), &w, &h);
+        const int ms = (int)timer.elapsed();
+        {
+            QMutexLocker lock(&m_mutex);
+            m_decoded++;
+            m_msTotal += ms;
+            if (ms > m_msMax) m_msMax = ms;
+        }
         if (n > 0 && w > 0 && h > 0 && n >= w * h * 4) {
-            emit decoded(job.which, QByteArray(rgba.constData(), w * h * 4), w, h);
+            emit decoded(m_which, QByteArray(rgba.constData(), w * h * 4), w, h);
         } else if (n < 0) {
             // The decoder may be left in a bad state: reopen it and wait for a key frame.
-            m_close(dec[job.which]);
-            dec[job.which] = 0;
+            m_close(dec);
+            dec = 0;
             {
                 QMutexLocker lock(&m_mutex);
-                m_waitKey[job.which] = true;
+                m_waitKey = true;
             }
-            emit decodeError(job.which);
+            emit decodeError(m_which);
         }
     }
-    for (int i = 0; i < 2; ++i)
-        if (dec[i]) m_close(dec[i]);
+    if (dec) m_close(dec);
 }

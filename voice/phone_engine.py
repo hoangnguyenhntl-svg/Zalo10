@@ -372,10 +372,18 @@ class PhoneEngine:
                         raise RuntimeError('UI IPC frame exceeded bound')
                     while b'\n' in self.input_buffer:
                         line,self.input_buffer=self.input_buffer.split(b'\n',1)
+                        frame=None
                         try:
-                            self.input(json.loads(line.decode('utf-8')))
-                        except (ValueError,TypeError):
-                            self.emit({'event':'error','reason':'invalid_ui_command'})
+                            frame=json.loads(line.decode('utf-8'))
+                            self.input(frame)
+                        except (ValueError,TypeError) as error:
+                            # kind/where: exception class and the action (or control act); never data
+                            where=''
+                            if isinstance(frame,dict):
+                                where=str(frame.get('action',''))[:24]
+                                content=frame.get('content')
+                                if isinstance(content,dict):where+='/'+str(content.get('act',''))[:24]
+                            self.emit({'event':'error','reason':'invalid_ui_command','kind':error.__class__.__name__,'where':where})
                 self.core.tick()
                 if self.media:
                     self.media.tick()

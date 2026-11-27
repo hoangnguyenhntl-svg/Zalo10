@@ -60,7 +60,7 @@ public:
     QVariant localImage() const { return m_localImage; }
     bool hasRemote() const { return m_remoteImage.isValid(); }
 
-    QString counters() const;           // numbers only, for the call-end log line
+    QString counters();                 // numbers only, for the call-end log line
 
 signals:
     void localFrameEncoded(bool key, const QByteArray &h264);
@@ -100,7 +100,8 @@ private:
     QByteArray m_readBuf;
     QByteArray m_paramSets;             // last SPS/PPS seen from the encoder (Annex B)
 
-    VideoDecodeThread *m_decoder;
+    VideoDecodeThread *m_decoder;       // remote stream
+    VideoDecodeThread *m_preview;       // our own stream
     QVariant m_remoteImage;
     QVariant m_localImage;
 
@@ -111,7 +112,8 @@ private:
     bool m_loggedFirstCam, m_loggedFirstRx;
 };
 
-// One worker thread, two FFmpeg decoders: 0 = remote stream, 1 = our own stream (preview).
+// One worker thread and one FFmpeg decoder per stream: 0 = remote, 1 = our own (preview). Separate
+// threads so the preview (low priority) never delays the other person's picture.
 class VideoDecodeThread : public QThread
 {
     Q_OBJECT
@@ -120,13 +122,15 @@ public:
     typedef int   (*DecFrameFn)(void *, const void *, int, void *, int, int *, int *);
     typedef void  (*DecCloseFn)(void *);
 
-    VideoDecodeThread(DecOpenFn open, DecFrameFn frame, DecCloseFn close, QObject *parent = 0);
+    VideoDecodeThread(int which, int maxQueue, DecOpenFn open, DecFrameFn frame, DecCloseFn close, QObject *parent = 0);
     virtual ~VideoDecodeThread();
 
-    // Returns false when the job was dropped (queue full): the stream must restart at a key frame.
-    bool push(int which, bool key, const QByteArray &h264);
-    void reset();                       // drop queued work and reopen both decoders
+    // Returns false when the frame could not be used (queue overflow, or still waiting for a key
+    // frame after one): the caller should ask for a new key frame.
+    bool push(bool key, const QByteArray &h264);
+    void reset();                       // drop queued work, reopen the decoder, clear the counters
     void stopThread();
+    QString counters();                 // decoded / dropped / decode time
 
 signals:
     void decoded(int which, const QByteArray &rgba, int w, int h);
@@ -136,7 +140,9 @@ protected:
     virtual void run();
 
 private:
-    struct Job { int which; bool key; QByteArray data; };
+    struct Job { bool key; QByteArray data; };
+    int        m_which;
+    int        m_maxQueue;
     DecOpenFn  m_open;
     DecFrameFn m_frame;
     DecCloseFn m_close;
@@ -145,7 +151,8 @@ private:
     QList<Job> m_jobs;
     bool m_quit;
     bool m_reset;
-    bool m_waitKey[2];                  // after a drop, skip until the next key frame
+    bool m_waitKey;                     // after a drop, skip until the next key frame
+    int  m_decoded, m_dropped, m_overflows, m_msTotal, m_msMax;
 };
 
 #endif

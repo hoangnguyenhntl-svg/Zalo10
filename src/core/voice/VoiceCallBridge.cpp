@@ -414,6 +414,9 @@ void VoiceCallBridge::applyEvent(const QVariantMap &event)
                  << "stage=" << event.value("stage").toString()
                  << "code=" << event.value("code").toString();
         logEngineTrace();
+        // The engine reports a command or control frame it could not use and carries on with the
+        // call; ending the call screen here left the call running without a UI (seen on device).
+        if (event.value("reason").toString() == "invalid_ui_command") return;
         emit engineError(event.value("reason").toString());
         failDial("engine_error");
     }
