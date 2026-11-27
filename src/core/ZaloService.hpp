@@ -412,6 +412,7 @@ private slots:
     void onSendGifDone();
     void onSendVideoChunkUploadDone();
     void onSendVideoMsgDone();
+    void onFileDoneWatchdog();
     // ContactPicker emits exactly one of canceled/error/contactSelected per open() (single-select).
     void onContactPickerCanceled();
     void onContactPickerError();
